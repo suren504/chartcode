@@ -1,4 +1,5 @@
 import AppKit
+import CoreFoundation
 import Foundation
 
 // 队标始终以原始数据坐标为中心，重叠时按输入顺序叠放。
@@ -20,13 +21,16 @@ struct Point: Decodable {
         let gap: Double?
     }
 
-    let x: Double, y: Double
-    let logo: String?
+    let team: String
+    let attempts: Int, wins: Int
+    var x: Double { Double(attempts) }
+    var y: Double { 100 * Double(wins) / Double(attempts) }
+    var logo: String? { "教练/\(team).png" }
     let label: Label?
 }
 
 struct Chart: Decodable {
-    enum Reference: String, Decodable { case median, mean }
+    enum Reference: String, Decodable { case median, mean, zero }
 
     struct Connection: Decodable {
         let pointIndices: [Int]
@@ -46,7 +50,7 @@ struct Chart: Decodable {
     let backgroundImage: String?
     let reference: Reference?
     let logoSize: Double?
-    let glow: Bool?
+    let dotSize: Double?
 }
 
 struct ChartError: LocalizedError {
@@ -96,13 +100,14 @@ func axisTitle(_ axis: Axis, name: String) throws -> String {
     let label = axis.label.trimmingCharacters(in: .whitespacesAndNewlines)
     let low = axis.low?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     let high = axis.high?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    if !label.isEmpty, axis.low == nil, axis.high == nil { return label }
     guard !label.isEmpty, !low.isEmpty, !high.isEmpty else {
         throw ChartError(message: "\(name) 须填写轴名称 label 和两端文案 low、high")
     }
     return "<——\(low)  \(label)  \(high)——>"
 }
 
-func render(_ chart: Chart, input: URL, output: URL, root: URL) throws {
+func render(_ chart: Chart, assets: URL, output: URL) throws {
     guard !chart.points.isEmpty else { throw ChartError(message: "至少需要一个数据点") }
     let xTitle = try axisTitle(chart.xAxis, name: "X 轴")
     let yTitle = try axisTitle(chart.yAxis, name: "Y 轴")
@@ -114,17 +119,20 @@ func render(_ chart: Chart, input: URL, output: URL, root: URL) throws {
     }
     let logoSize = chart.logoSize ?? 80
     guard (1...200).contains(logoSize) else { throw ChartError(message: "logoSize 须在 1 到 200 之间") }
-    let styles = try JSONSerialization.jsonObject(with: Data(contentsOf: root.appendingPathComponent("样式.json")))
-        as? [String: [String: Any]] ?? [:]
-    let heading = (styles["header"] ?? [:]).merging(styles["散点图"] ?? [:]) { _, value in value }
+    let dotSize = chart.dotSize ?? 10
+    guard (1...200).contains(dotSize) else { throw ChartError(message: "dotSize 须在 1 到 200 之间") }
+    let heading = chartStyle
     guard let padding = heading["axisPadding"] as? Double, (0...1).contains(padding) else {
         throw ChartError(message: "样式.json 的 axisPadding 须在 0 到 1 之间")
     }
     let xs = chart.points.map(\.x), ys = chart.points.map(\.y)
     let xDomain = try domain(chart.xAxis, xs, paddingRatio: padding)
     let yDomain = try domain(chart.yAxis, ys, paddingRatio: padding)
+    if chart.reference == .zero, !xDomain.contains(0) || !yDomain.contains(0) {
+        throw ChartError(message: "使用零值参考线时，两轴范围须包含 0")
+    }
     func loadImage(_ path: String) throws -> NSImage {
-        let url = URL(fileURLWithPath: path, relativeTo: input.deletingLastPathComponent())
+        let url = assets.appendingPathComponent(path)
         guard let image = NSImage(contentsOf: url), image.size.width > 0, image.size.height > 0 else {
             throw ChartError(message: "无法读取素材：\(path)")
         }
@@ -132,7 +140,7 @@ func render(_ chart: Chart, input: URL, output: URL, root: URL) throws {
     }
     let logos = try chart.points.map { try $0.logo.map(loadImage) }
     let background = try chart.backgroundImage.map(loadImage)
-    let width = 1600.0, height = 1200.0, scale = 2.0
+    let width = 1600.0, height = 1200.0, scale = 1.0
     let plot = CGRect(x: 116, y: 143, width: 1436, height: 958)
     let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(width * scale),
                                  pixelsHigh: Int(height * scale), bitsPerSample: 8, samplesPerPixel: 4,
@@ -181,8 +189,9 @@ func render(_ chart: Chart, input: URL, output: URL, root: URL) throws {
 
     func font(_ size: Double, _ bold: Bool) -> NSFont {
         let primary = NSFont(name: bold ? "Menlo-Bold" : "Menlo-Regular", size: size)!
-        let cjk = NSFontDescriptor(name: bold ? "PingFangSC-Semibold" : "PingFangSC-Regular", size: size)
-        return NSFont(descriptor: primary.fontDescriptor.addingAttributes([.cascadeList: [cjk]]), size: size)!
+        let names = bold ? ["PingFangSC-Semibold", "MicrosoftYaHei-Bold"] : ["PingFangSC-Regular", "MicrosoftYaHei"]
+        let cjk = names.compactMap { NSFont(name: $0, size: size)?.fontDescriptor }
+        return NSFont(descriptor: primary.fontDescriptor.addingAttributes([.cascadeList: cjk]), size: size)!
     }
     func text(_ label: String, _ x: Double, _ y: Double, _ size: Double,
               _ fill: NSColor, bold: Bool = false, align: Double = 0, maxWidth: Double? = nil,
@@ -220,29 +229,13 @@ func render(_ chart: Chart, input: URL, output: URL, root: URL) throws {
     func y(_ value: Double) -> Double { plot.maxY - plot.height * fraction(value, yDomain, chart.yAxis.reverse) }
     func position(_ point: Point) -> CGPoint { CGPoint(x: x(point.x), y: y(point.y)) }
     func referenceValue(_ values: [Double]) -> Double {
-        chart.reference == .mean ? values.reduce(0, +) / Double(values.count) : median(values)
+        switch chart.reference {
+        case .zero: return 0
+        case .mean: return values.reduce(0, +) / Double(values.count)
+        case .median, nil: return median(values)
+        }
     }
     let midX = x(referenceValue(xs)), midY = y(referenceValue(ys))
-    if chart.glow != false {
-        let green = color(114, 196, 165), red = color(233, 157, 171)
-        context.saveGState()
-        context.clip(to: plot)
-        for point in chart.points {
-            let p = position(point)
-            let dx = (p.x - midX) / max(1, p.x >= midX ? plot.maxX - midX : midX - plot.minX)
-            let dy = (midY - p.y) / max(1, p.y <= midY ? midY - plot.minY : plot.maxY - midY)
-            let score = (dx + dy) / 2
-            let weight = min(1, max(0, (abs(score) - 0.14) / 0.64))
-            if weight == 0 { continue }
-            let tint = score > 0 ? green : red
-            let colors = [0.62, 0.36, 0.10, 0].map { tint.withAlphaComponent($0 * weight).cgColor }
-            let gradient = CGGradient(colorsSpace: CGColorSpace(name: CGColorSpace.sRGB),
-                                      colors: colors as CFArray, locations: [0, 0.35, 0.68, 1])!
-            context.drawRadialGradient(gradient, startCenter: p, startRadius: 0, endCenter: p,
-                                       endRadius: 42 + 133 * weight, options: [])
-        }
-        context.restoreGState()
-    }
     for tick in ticks(xDomain) {
         let value = x(tick)
         line(CGPoint(x: value, y: plot.minY), CGPoint(x: value, y: plot.maxY), grid)
@@ -283,9 +276,10 @@ func render(_ chart: Chart, input: URL, output: URL, root: URL) throws {
                       from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true,
                       hints: [.interpolation: NSImageInterpolation.high])
         } else {
-            halfHeight = 5
+            halfHeight = dotSize / 2
             context.setFillColor(ink.cgColor)
-            context.fillEllipse(in: CGRect(x: p.x - 5, y: p.y - 5, width: 10, height: 10))
+            context.fillEllipse(in: CGRect(x: p.x - halfHeight, y: p.y - halfHeight,
+                                           width: dotSize, height: dotSize))
         }
         if let label = point.label {
             guard let tint = hexColor(label.color) else { throw ChartError(message: "点位标注颜色须为 #RRGGBB") }
@@ -325,25 +319,46 @@ func render(_ chart: Chart, input: URL, output: URL, root: URL) throws {
         throw ChartError(message: "无法编码 PNG")
     }
     try png.write(to: output, options: .atomic)
-    print("已保存 \(output.path)（3200×2400）")
+    print("已保存 \(output.path)（\(bitmap.pixelsWide)×\(bitmap.pixelsHigh)）")
 }
 
-guard (2...3).contains(CommandLine.arguments.count) else {
-    print("用法：swift 散点图.swift 数据.json [成品.png]")
-    exit(CommandLine.arguments.count == 1 ? 0 : 1)
-}
+let chartPadding = 0.10
+let chartStyle: [String: Any] = ["axisPadding": chartPadding, "title": 48.0, "subtitle": 22.0,
+                               "titleBold": true, "subtitleBold": true,
+                               "titleColor": "#2C3E50", "subtitleColor": "#566473"]
+
 do {
-    let root = URL(fileURLWithPath: #filePath).standardizedFileURL.deletingLastPathComponent().deletingLastPathComponent()
-    let input = URL(fileURLWithPath: CommandLine.arguments[1]).standardizedFileURL
-    let output = CommandLine.arguments.count == 3
-        ? URL(fileURLWithPath: CommandLine.arguments[2]).standardizedFileURL
-        : root.appendingPathComponent("成品图/散点图.png")
-    guard output.pathExtension.lowercased() == "png",
-          output.resolvingSymlinksInPath() != input.resolvingSymlinksInPath() else {
-        throw ChartError(message: "请指定独立的 PNG 输出路径")
+    let root = URL(fileURLWithPath: #filePath).standardizedFileURL.deletingLastPathComponent()
+    guard CommandLine.arguments.count <= 2 else {
+        throw ChartError(message: "用法：swift 生图.swift [挑战数据.json]，省略路径时读取标准输入")
     }
-    let chart = try JSONDecoder().decode(Chart.self, from: Data(contentsOf: input))
-    try render(chart, input: input, output: output, root: root)
+    let input: Data
+    if let path = CommandLine.arguments.dropFirst().first {
+        input = try Data(contentsOf: URL(fileURLWithPath: path))
+    } else {
+        input = FileHandle.standardInput.readDataToEndOfFile()
+    }
+    guard let data = try JSONSerialization.jsonObject(with: input) as? [String: Any] else {
+        throw ChartError(message: "请提供包含 points 的挑战数据")
+    }
+    let credit = "制作：俗人罢了｜数据：NBA官网"
+    let subtitle = (data["asOf"] as? String).map { "截至\($0)｜\(credit)" } ?? credit
+    let defaults: [String: Any] = [
+        "title": "NBA2026-27常规赛球队挑战次数VS成功率", "subtitle": subtitle,
+        "xAxis": ["label": "挑战次数（次）"], "yAxis": ["label": "挑战成功率（%）"],
+        "reference": "mean", "logoSize": 84, "backgroundColor": "#F2F3F4",
+        "quadrants": ["topLeft": "保守但有效", "topRight": "挑战之神",
+                      "bottomLeft": "挑战之鬼", "bottomRight": "又菜又爱挑"],
+        "quadrantColors": ["topRight": "#1A8044", "bottomLeft": "#C93A32"]
+    ]
+    let configured = defaults.merging(data) { _, provided in provided }
+    let chart = try JSONDecoder().decode(Chart.self, from: JSONSerialization.data(withJSONObject: configured))
+    for point in chart.points {
+        guard point.attempts > 0, point.wins >= 0, point.wins <= point.attempts else {
+            throw ChartError(message: "\(point.team) 的挑战次数或成功次数无效")
+        }
+    }
+    try render(chart, assets: root, output: root.appendingPathComponent(chart.title + ".png"))
 } catch {
     FileHandle.standardError.write(Data("绘图失败：\(error.localizedDescription)\n".utf8))
     exit(1)
